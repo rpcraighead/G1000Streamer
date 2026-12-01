@@ -1,0 +1,22 @@
+[Unit]
+Description=X-Plane 12 G1000 Dual Display Receiver
+After=graphical.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/g1000_receiver
+Environment=PYTHONUNBUFFERED=1
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/pi/.Xauthority
+# Disable X11 screen blanking / DPMS before starting receiver (no-op if Wayland)
+ExecStartPre=-/bin/sh -c 'xset s off -dpms s noblank 2>/dev/null || true'
+ExecStart=/usr/bin/python3 /home/pi/g1000_receiver/g1000_receiver.py --host 192.168.1.100
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

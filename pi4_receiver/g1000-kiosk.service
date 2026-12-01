@@ -1,0 +1,23 @@
+[Unit]
+Description=X-Plane 12 G1000 Dual Display Kiosk (Pi OS Lite)
+After=network-online.target systemd-user-sessions.service
+Wants=network-online.target
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+User=pi
+SupplementaryGroups=video render input tty
+WorkingDirectory=/opt/g1000_receiver
+Environment=HOME=/home/pi
+Environment=PYTHONUNBUFFERED=1
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/xinit /opt/g1000_receiver/kiosk_session.sh -- :0 vt1 -keeptty -nocursor
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
