@@ -1,6 +1,6 @@
 # G1000Streamer — X-Plane 12 to Raspberry Pi 4 Dual G1000 Display
 
-Streams the native X-Plane 12 Garmin G1000 **PFD** (`xplm_device_G1000_PFD_1`) and **MFD** (`xplm_device_G1000_MFD`) textures over LAN/Wi-Fi TCP to a **Raspberry Pi 4** driving dual **1024×768** RealSimGear G1000 bezel displays — with **zero external runtime dependencies** and no Air Manager / Air Player subscription.
+Streams the native X-Plane 12 Garmin G1000 **PFD** (`xplm_device_G1000_PFD_1`) and **MFD** (`xplm_device_G1000_MFD`) — **including automatic Aerobask SASL 3D-panel composite capture** (Epic E1000 G1000, Phenom 300 Synthetic Vision, custom EIS, CAS alerts, and overlays) — over LAN/Wi-Fi TCP to a **Raspberry Pi 4** driving dual **1024×768** RealSimGear G1000 bezel displays, with **zero external runtime dependencies** and no Air Manager / Air Player subscription.
 
 ---
 
@@ -91,12 +91,22 @@ pfd_port = 5001
 mfd_port = 5002
 target_fps = 25
 jpeg_quality = 80
-# Optional pixel crop (x,y,w,h) from OpenGL viewport origin (bottom-left):
-# pfd_crop = 0,0,1024,768
-# mfd_crop = 0,0,1024,768
+pfd_crop = 0,0,0,0
+mfd_crop = 0,0,0,0
+
+# Automatic aircraft detection:
+#   auto     = Auto-detects Aerobask G1000 aircraft (via config/g1000.json) and captures
+#              the post-SASL 3D lit panel FBO (Synthetic Vision, PT6/jet EIS, CAS, overlays),
+#              switching back automatically to native Laminar avionics FBOs for C172/default aircraft.
+#   avionics = Always capture Laminar G1000_PFD_1 / G1000_MFD avionics FBOs.
+#   panel    = Always capture 3D panel rects (pfd_panel_rect / mfd_panel_rect).
+capture_mode = auto
+pfd_panel_rect = 0,0,0,0
+mfd_panel_rect = 0,0,0,0
+panel_render_type = -1
 ```
 
-Use **Plugins -> G1000Streamer -> Log Status to Log.txt** to check connection status, frame counts, and captured resolution in X-Plane's `Log.txt`.
+Use **Plugins -> G1000Streamer -> Log Status to Log.txt** to inspect active capture mode (`AVIONICS` vs. `PANEL`), locked post-SASL FBO slot, connection status, frame counts, and captured resolution in X-Plane's `Log.txt`.
 
 ---
 
