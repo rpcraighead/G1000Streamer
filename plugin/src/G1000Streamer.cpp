@@ -49,7 +49,9 @@
 
 #include "XPLMDisplay.h"
 #include "XPLMMenus.h"
+#include "XPLMPlanes.h"
 #include "XPLMPlugin.h"
+#include "XPLMProcessing.h"
 #include "XPLMUtilities.h"
 
 #if defined(G1000_USE_STB)
@@ -177,6 +179,12 @@ struct CropRect {
     bool enabled() const { return w > 0 && h > 0; }
 };
 
+enum class CaptureMode {
+    Auto,
+    Avionics,
+    Panel
+};
+
 struct Config {
     std::string bindIp = "0.0.0.0";
     int pfdPort = 5001;
@@ -185,11 +193,31 @@ struct Config {
     int jpegQuality = 80;
     CropRect pfdCrop{};
     CropRect mfdCrop{};
+    CaptureMode captureMode = CaptureMode::Auto;
+    CropRect pfdPanelRect{};
+    CropRect mfdPanelRect{};
 };
 
 static GLProcs g_gl;
 static Config g_config;
 static std::mutex g_configMutex;
+
+// Active runtime capture state (updated on plane load / config reload)
+static std::atomic<bool> g_activePanelMode{false};
+static std::atomic<int64_t> g_lastPanelFrameMs{0};
+static std::mutex g_panelStateMutex;
+static CropRect g_activePfdPanelRect{1536, 0, 1024, 768};
+static CropRect g_activeMfdPanelRect{1536, 768, 1024, 768};
+static std::string g_activeAircraftDesc = "(none)";
+static std::string g_activeModeReason = "avionics";
+static bool g_panelDrawHooked = false;
+static XPLMFlightLoopID g_rehookFlightLoop = nullptr;
+static int g_rehookPassRemaining = 0;
+
+static int64_t steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 #if defined(_WIN32) && !defined(G1000_USE_STB)
 static ULONG_PTR g_gdiplusToken = 0;
@@ -304,6 +332,21 @@ static void loadConfig() {
                 cfg.pfdCrop = parseCrop(val);
             } else if (key == "mfd_crop") {
                 cfg.mfdCrop = parseCrop(val);
+            } else if (key == "capture_mode") {
+                std::string low = val;
+                std::transform(low.begin(), low.end(), low.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (low == "panel") {
+                    cfg.captureMode = CaptureMode::Panel;
+                } else if (low == "avionics") {
+                    cfg.captureMode = CaptureMode::Avionics;
+                } else {
+                    cfg.captureMode = CaptureMode::Auto;
+                }
+            } else if (key == "pfd_panel_rect") {
+                cfg.pfdPanelRect = parseCrop(val);
+            } else if (key == "mfd_panel_rect") {
+                cfg.mfdPanelRect = parseCrop(val);
             }
         } catch (...) {
             XPLMDebugString(("G1000Streamer: Ignoring invalid config value for '" + key + "'\n").c_str());
@@ -321,10 +364,89 @@ static void loadConfig() {
     }
 
     std::ostringstream oss;
+    const char* modeStr = (cfg.captureMode == CaptureMode::Panel) ? "panel"
+                        : (cfg.captureMode == CaptureMode::Avionics) ? "avionics" : "auto";
     oss << "G1000Streamer: Loaded config (" << iniPath << ") - Bind:" << cfg.bindIp
         << " PFD:" << cfg.pfdPort << " MFD:" << cfg.mfdPort
-        << " FPS:" << cfg.targetFps << " Q:" << cfg.jpegQuality << "\n";
+        << " FPS:" << cfg.targetFps << " Q:" << cfg.jpegQuality
+        << " Mode:" << modeStr << "\n";
     XPLMDebugString(oss.str().c_str());
+}
+
+// Strip // single-line comments and extract "position": [x, y, w, h] inside a
+// named top-level section ("pfd" or "mfd") of an Aerobask config/g1000.json.
+static bool extractJsonSectionPosition(const std::string& jsonText, const char* sectionKey, CropRect& outRect) {
+    std::string needle = std::string("\"") + sectionKey + "\"";
+    size_t secPos = jsonText.find(needle);
+    if (secPos == std::string::npos) return false;
+
+    size_t braceStart = jsonText.find('{', secPos + needle.size());
+    if (braceStart == std::string::npos) return false;
+
+    // Limit search to this section's matching closing brace
+    int depth = 0;
+    size_t braceEnd = braceStart;
+    for (; braceEnd < jsonText.size(); ++braceEnd) {
+        if (jsonText[braceEnd] == '{') ++depth;
+        else if (jsonText[braceEnd] == '}') {
+            --depth;
+            if (depth == 0) break;
+        }
+    }
+    if (depth != 0) return false;
+
+    std::string block = jsonText.substr(braceStart, braceEnd - braceStart + 1);
+    size_t posKey = block.find("\"position\"");
+    if (posKey == std::string::npos) return false;
+    size_t arrStart = block.find('[', posKey);
+    size_t arrEnd = (arrStart != std::string::npos) ? block.find(']', arrStart) : std::string::npos;
+    if (arrStart == std::string::npos || arrEnd == std::string::npos) return false;
+
+    std::string inner = block.substr(arrStart + 1, arrEnd - arrStart - 1);
+    CropRect parsed = parseCrop(inner);
+    if (!parsed.enabled()) return false;
+    outRect = parsed;
+    return true;
+}
+
+static bool detectAerobaskG1000Json(std::string& outAcfName, CropRect& outPfd, CropRect& outMfd) {
+    char acfName[256] = {};
+    char acfPath[512] = {};
+    XPLMGetNthAircraftModel(0, acfName, acfPath);
+    outAcfName = acfName;
+    std::string fullPath(acfPath);
+    if (fullPath.empty()) return false;
+
+    size_t slash = fullPath.find_last_of("\\/");
+    if (slash == std::string::npos) return false;
+    std::string acfDir = fullPath.substr(0, slash + 1);
+
+    std::string jsonPath = acfDir + "config/g1000.json";
+    std::ifstream jf(jsonPath);
+    if (!jf.is_open()) {
+        jsonPath = acfDir + "config\\g1000.json";
+        jf.open(jsonPath);
+    }
+    if (!jf.is_open()) return false;
+
+    std::ostringstream cleaned;
+    std::string line;
+    while (std::getline(jf, line)) {
+        size_t cmt = line.find("//");
+        if (cmt != std::string::npos) line.erase(cmt);
+        cleaned << line << '\n';
+    }
+    std::string content = cleaned.str();
+
+    CropRect pfd{};
+    CropRect mfd{};
+    bool hasPfd = extractJsonSectionPosition(content, "pfd", pfd);
+    bool hasMfd = extractJsonSectionPosition(content, "mfd", mfd);
+    if (!hasPfd && !hasMfd) return false;
+
+    outPfd = hasPfd ? pfd : CropRect{1536, 0, 1024, 768};
+    outMfd = hasMfd ? mfd : CropRect{1536, 768, 1024, 768};
+    return true;
 }
 
 static bool sendAll(SocketHandle s, const char* data, size_t len) {
@@ -470,8 +592,33 @@ public:
     int lastWidth() const { return m_lastCapW.load(std::memory_order_relaxed); }
     int lastHeight() const { return m_lastCapH.load(std::memory_order_relaxed); }
 
+    void resetViewportLog() {
+        m_loggedViewport = false;
+        resetPboAndStaging();
+    }
+
+    // Called from xplm_Phase_Gauges (after draw) when Panel capture mode is active
+    // (e.g., Aerobask Epic E1000G / Phenom 300 where SASL composites Synthetic Vision,
+    // custom PT6 EIS, CAS messages, and overlays onto the 3D panel texture).
+    void onPanelAfterDraw(const GLint vp[4], const CropRect& panelRect) {
+        if (!panelRect.enabled()) return;
+        if (vp[2] < panelRect.x + panelRect.w || vp[3] < panelRect.y + panelRect.h) {
+            return;
+        }
+        captureViewportRect(vp, panelRect, true);
+    }
+
 private:
     static int drawCallback(XPLMDeviceID /*inDeviceID*/, int /*inIsBefore*/, void* inRefcon) {
+        if (g_activePanelMode.load(std::memory_order_relaxed)) {
+            // In Panel mode, let xplm_Phase_Gauges drive capture whenever it is actively firing.
+            // If X-Plane pauses 3D panel rendering (e.g. external chase view), fall back gracefully
+            // after 1500 ms so the Pi 4 displays never freeze.
+            int64_t lastPanel = g_lastPanelFrameMs.load(std::memory_order_relaxed);
+            if (lastPanel > 0 && (steadyNowMs() - lastPanel) < 1500) {
+                return 1;
+            }
+        }
         auto* self = static_cast<DeviceStreamer*>(inRefcon);
         if (self) self->onAfterDraw();
         return 1;
@@ -486,6 +633,14 @@ private:
     }
 
     void onAfterDraw() {
+        GLint vp[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_VIEWPORT, vp);
+        if (vp[2] <= 0 || vp[3] <= 0) return;
+        CropRect fullVp{0, 0, vp[2], vp[3]};
+        captureViewportRect(vp, fullVp, false);
+    }
+
+    void captureViewportRect(const GLint vp[4], const CropRect& baseRect, bool isPanelMode) {
         if (!m_hasClient.load(std::memory_order_relaxed)) {
             m_pboPrimed = false;
             return;
@@ -508,28 +663,25 @@ private:
 
         g_gl.init();
 
-        GLint vp[4] = {0, 0, 0, 0};
-        glGetIntegerv(GL_VIEWPORT, vp);
-        if (vp[2] <= 0 || vp[3] <= 0) return;
-
-        int capX = vp[0];
-        int capY = vp[1];
-        int w = vp[2];
-        int h = vp[3];
+        int capX = vp[0] + baseRect.x;
+        int capY = vp[1] + baseRect.y;
+        int w = baseRect.w;
+        int h = baseRect.h;
         if (crop.enabled()) {
-            int cx = std::min(crop.x, vp[2] - 1);
-            int cy = std::min(crop.y, vp[3] - 1);
-            w = std::min(crop.w, vp[2] - cx);
-            h = std::min(crop.h, vp[3] - cy);
-            capX = vp[0] + cx;
-            capY = vp[1] + cy;
+            int cx = std::min(crop.x, baseRect.w - 1);
+            int cy = std::min(crop.y, baseRect.h - 1);
+            w = std::min(crop.w, baseRect.w - cx);
+            h = std::min(crop.h, baseRect.h - cy);
+            capX = vp[0] + baseRect.x + cx;
+            capY = vp[1] + baseRect.y + cy;
         }
         if (w <= 0 || h <= 0) return;
 
         if (!m_loggedViewport) {
             m_loggedViewport = true;
             std::ostringstream oss;
-            oss << "G1000Streamer: " << m_name << " viewport=(" << vp[0] << "," << vp[1]
+            oss << "G1000Streamer: " << m_name << " [" << (isPanelMode ? "PANEL" : "AVIONICS")
+                << "] viewport=(" << vp[0] << "," << vp[1]
                 << "," << vp[2] << "x" << vp[3] << "), capture=(" << capX << "," << capY
                 << "," << w << "x" << h << ")\n";
             XPLMDebugString(oss.str().c_str());
@@ -868,13 +1020,152 @@ static std::unique_ptr<DeviceStreamer> g_mfdStreamer;
 static XPLMMenuID g_menuId = nullptr;
 static int g_parentMenuItem = -1;
 
+static int panelGaugesDrawCallback(XPLMDrawingPhase /*inPhase*/, int /*inIsBefore*/, void* /*inRefcon*/) {
+    if (!g_activePanelMode.load(std::memory_order_relaxed)) {
+        return 1;
+    }
+    GLint vp[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, vp);
+    if (vp[2] <= 0 || vp[3] <= 0) return 1;
+
+    CropRect pfdRect{}, mfdRect{};
+    {
+        std::lock_guard<std::mutex> lk(g_panelStateMutex);
+        pfdRect = g_activePfdPanelRect;
+        mfdRect = g_activeMfdPanelRect;
+    }
+
+    if (vp[2] >= pfdRect.x + pfdRect.w && vp[3] >= pfdRect.y + pfdRect.h) {
+        g_lastPanelFrameMs.store(steadyNowMs(), std::memory_order_relaxed);
+    }
+    if (g_pfdStreamer) g_pfdStreamer->onPanelAfterDraw(vp, pfdRect);
+    if (g_mfdStreamer) g_mfdStreamer->onPanelAfterDraw(vp, mfdRect);
+    return 1;
+}
+
+static void unhookPanelDraw() {
+    if (g_panelDrawHooked) {
+        XPLMUnregisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, nullptr);
+        g_panelDrawHooked = false;
+    }
+}
+
+static void rehookPanelDrawTail() {
+    unhookPanelDraw();
+    XPLMRegisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, nullptr);
+    g_panelDrawHooked = true;
+}
+
+static float rehookFlightLoopCallback(float /*inElapsedSinceLastCall*/, float /*inElapsedTimeSinceLastFlightLoop*/, int /*inCounter*/, void* /*inRefcon*/) {
+    if (!g_activePanelMode.load(std::memory_order_relaxed)) {
+        g_rehookPassRemaining = 0;
+        return 0.0f;
+    }
+    rehookPanelDrawTail();
+    if (g_pfdStreamer) g_pfdStreamer->resetViewportLog();
+    if (g_mfdStreamer) g_mfdStreamer->resetViewportLog();
+    XPLMDebugString("G1000Streamer: Re-hooked xplm_Phase_Gauges (after-draw) at tail after aircraft SASL initialization.\n");
+    --g_rehookPassRemaining;
+    return (g_rehookPassRemaining > 0) ? 4.0f : 0.0f;
+}
+
+static void updateCaptureModeForCurrentAircraft() {
+    Config cfg;
+    {
+        std::lock_guard<std::mutex> lk(g_configMutex);
+        cfg = g_config;
+    }
+
+    std::string acfName;
+    CropRect autoPfd{};
+    CropRect autoMfd{};
+    bool foundAerobask = detectAerobaskG1000Json(acfName, autoPfd, autoMfd);
+
+    bool usePanel = false;
+    std::string reason = "avionics";
+    CropRect pfdRect{1536, 0, 1024, 768};
+    CropRect mfdRect{1536, 768, 1024, 768};
+
+    if (cfg.captureMode == CaptureMode::Panel) {
+        usePanel = true;
+        reason = "config.ini capture_mode=panel";
+        if (foundAerobask) { pfdRect = autoPfd; mfdRect = autoMfd; }
+    } else if (cfg.captureMode == CaptureMode::Auto && foundAerobask) {
+        usePanel = true;
+        reason = "auto-detected Aerobask config/g1000.json";
+        pfdRect = autoPfd;
+        mfdRect = autoMfd;
+    } else {
+        usePanel = false;
+        reason = (cfg.captureMode == CaptureMode::Avionics)
+                 ? "config.ini capture_mode=avionics"
+                 : "standard X-Plane avionics";
+    }
+
+    if (cfg.pfdPanelRect.enabled()) pfdRect = cfg.pfdPanelRect;
+    if (cfg.mfdPanelRect.enabled()) mfdRect = cfg.mfdPanelRect;
+
+    {
+        std::lock_guard<std::mutex> lk(g_panelStateMutex);
+        g_activePfdPanelRect = pfdRect;
+        g_activeMfdPanelRect = mfdRect;
+        g_activeAircraftDesc = acfName.empty() ? "(none)" : acfName;
+        g_activeModeReason = reason;
+    }
+    g_activePanelMode.store(usePanel, std::memory_order_relaxed);
+    g_lastPanelFrameMs.store(0, std::memory_order_relaxed);
+
+    if (g_pfdStreamer) g_pfdStreamer->resetViewportLog();
+    if (g_mfdStreamer) g_mfdStreamer->resetViewportLog();
+
+    if (usePanel) {
+        rehookPanelDrawTail();
+        if (g_rehookFlightLoop) {
+            g_rehookPassRemaining = 2; // Re-hook at +2s and +6s so we always run AFTER SASL registers its draw callback
+            XPLMScheduleFlightLoop(g_rehookFlightLoop, 2.0f, 1);
+        }
+        std::ostringstream oss;
+        oss << "G1000Streamer: Switched to PANEL capture mode for '" << acfName
+            << "' (" << reason << ") - PFD=(" << pfdRect.x << "," << pfdRect.y << "," << pfdRect.w << "x" << pfdRect.h
+            << ") MFD=(" << mfdRect.x << "," << mfdRect.y << "," << mfdRect.w << "x" << mfdRect.h << ")\n";
+        XPLMDebugString(oss.str().c_str());
+    } else {
+        unhookPanelDraw();
+        if (g_rehookFlightLoop) {
+            g_rehookPassRemaining = 0;
+            XPLMScheduleFlightLoop(g_rehookFlightLoop, 0.0f, 1);
+        }
+        std::ostringstream oss;
+        oss << "G1000Streamer: Using AVIONICS capture mode for '" << (acfName.empty() ? "(none)" : acfName)
+            << "' (" << reason << ")\n";
+        XPLMDebugString(oss.str().c_str());
+    }
+}
+
 static void menuHandler(void* /*inMenuRef*/, void* inItemRef) {
     intptr_t cmd = reinterpret_cast<intptr_t>(inItemRef);
     if (cmd == 1) {
         loadConfig();
+        updateCaptureModeForCurrentAircraft();
     } else if (cmd == 2) {
+        std::string acf, reason;
+        CropRect pr{}, mr{};
+        {
+            std::lock_guard<std::mutex> lk(g_panelStateMutex);
+            acf = g_activeAircraftDesc;
+            reason = g_activeModeReason;
+            pr = g_activePfdPanelRect;
+            mr = g_activeMfdPanelRect;
+        }
+        bool panelMode = g_activePanelMode.load(std::memory_order_relaxed);
         std::ostringstream oss;
-        oss << "G1000Streamer Status: PFD="
+        oss << "G1000Streamer Status: Aircraft='" << acf << "', Mode="
+            << (panelMode ? "PANEL" : "AVIONICS") << " (" << reason << ")";
+        if (panelMode) {
+            oss << " [PFD=" << pr.x << "," << pr.y << "," << pr.w << "x" << pr.h
+                << " MFD=" << mr.x << "," << mr.y << "," << mr.w << "x" << mr.h << "]";
+        }
+        oss << " | PFD="
             << (g_pfdStreamer && g_pfdStreamer->isConnected() ? "CONNECTED" : "WAITING")
             << " (" << (g_pfdStreamer ? g_pfdStreamer->framesSent() : 0) << " frames, "
             << (g_pfdStreamer ? g_pfdStreamer->lastWidth() : 0) << "x"
@@ -884,6 +1175,8 @@ static void menuHandler(void* /*inMenuRef*/, void* inItemRef) {
             << (g_mfdStreamer ? g_mfdStreamer->lastWidth() : 0) << "x"
             << (g_mfdStreamer ? g_mfdStreamer->lastHeight() : 0) << ")\n";
         XPLMDebugString(oss.str().c_str());
+    } else if (cmd == 3) {
+        updateCaptureModeForCurrentAircraft();
     }
 }
 
@@ -934,14 +1227,28 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
             if (g_menuId) {
                 XPLMAppendMenuItem(g_menuId, "Reload config.ini", reinterpret_cast<void*>(static_cast<intptr_t>(1)), 0);
                 XPLMAppendMenuItem(g_menuId, "Log Status to Log.txt", reinterpret_cast<void*>(static_cast<intptr_t>(2)), 0);
+                XPLMAppendMenuItem(g_menuId, "Re-hook After SASL (Panel Mode)", reinterpret_cast<void*>(static_cast<intptr_t>(3)), 0);
             }
         }
     }
+
+    XPLMCreateFlightLoop_t flParams;
+    std::memset(&flParams, 0, sizeof(flParams));
+    flParams.structSize = sizeof(XPLMCreateFlightLoop_t);
+    flParams.phase = xplm_FlightLoop_Phase_AfterFlightModel;
+    flParams.callbackFunc = &rehookFlightLoopCallback;
+    flParams.refcon = nullptr;
+    g_rehookFlightLoop = XPLMCreateFlightLoop(&flParams);
 
     return 1;
 }
 
 PLUGIN_API void XPluginStop(void) {
+    unhookPanelDraw();
+    if (g_rehookFlightLoop) {
+        XPLMDestroyFlightLoop(g_rehookFlightLoop);
+        g_rehookFlightLoop = nullptr;
+    }
     if (g_menuId) {
         XPLMDestroyMenu(g_menuId);
         g_menuId = nullptr;
@@ -964,13 +1271,18 @@ PLUGIN_API void XPluginStop(void) {
 PLUGIN_API int XPluginEnable(void) {
     if (g_pfdStreamer) g_pfdStreamer->start();
     if (g_mfdStreamer) g_mfdStreamer->start();
+    updateCaptureModeForCurrentAircraft();
     return 1;
 }
 
 PLUGIN_API void XPluginDisable(void) {
+    unhookPanelDraw();
     if (g_pfdStreamer) g_pfdStreamer->stop();
     if (g_mfdStreamer) g_mfdStreamer->stop();
 }
 
-PLUGIN_API void XPluginReceiveMessage(XPLMPluginID /*inFrom*/, int /*inMsg*/, void* /*inParam*/) {
+PLUGIN_API void XPluginReceiveMessage(XPLMPluginID /*inFrom*/, int inMsg, void* inParam) {
+    if (inMsg == XPLM_MSG_PLANE_LOADED && reinterpret_cast<intptr_t>(inParam) == 0) {
+        updateCaptureModeForCurrentAircraft();
+    }
 }
