@@ -47,6 +47,7 @@
 #include <thread>
 #include <vector>
 
+#include "XPLMDataAccess.h"
 #include "XPLMDisplay.h"
 #include "XPLMMenus.h"
 #include "XPLMPlanes.h"
@@ -113,6 +114,27 @@
 #ifndef GL_READ_ONLY
   #define GL_READ_ONLY 0x88B8
 #endif
+#ifndef GL_FRAMEBUFFER_BINDING
+  #define GL_FRAMEBUFFER_BINDING 0x8CA6
+#endif
+#ifndef GL_READ_FRAMEBUFFER
+  #define GL_READ_FRAMEBUFFER 0x8CA8
+#endif
+#ifndef GL_DRAW_FRAMEBUFFER
+  #define GL_DRAW_FRAMEBUFFER 0x8CA9
+#endif
+#ifndef GL_READ_FRAMEBUFFER_BINDING
+  #define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#endif
+#ifndef GL_FRAMEBUFFER_COMPLETE
+  #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#endif
+#ifndef GL_COLOR_ATTACHMENT0
+  #define GL_COLOR_ATTACHMENT0 0x8CE0
+#endif
+#ifndef GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME
+  #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8CD1
+#endif
 #ifndef APIENTRY
   #define APIENTRY
 #endif
@@ -123,6 +145,10 @@ typedef void (APIENTRY* PFNGLBINDBUFFERPROC_G)(GLenum target, GLuint buffer);
 typedef void (APIENTRY* PFNGLBUFFERDATAPROC_G)(GLenum target, std::ptrdiff_t size, const void* data, GLenum usage);
 typedef void* (APIENTRY* PFNGLMAPBUFFERPROC_G)(GLenum target, GLenum access);
 typedef GLboolean (APIENTRY* PFNGLUNMAPBUFFERPROC_G)(GLenum target);
+typedef void (APIENTRY* PFNGLBINDFRAMEBUFFERPROC_G)(GLenum target, GLuint framebuffer);
+typedef GLboolean (APIENTRY* PFNGLISFRAMEBUFFERPROC_G)(GLuint framebuffer);
+typedef GLenum (APIENTRY* PFNGLCHECKFRAMEBUFFERSTATUSPROC_G)(GLenum target);
+typedef void (APIENTRY* PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC_G)(GLenum target, GLenum attachment, GLenum pname, GLint* params);
 
 static void* resolveGLProc(const char* name) {
 #if defined(_WIN32)
@@ -151,6 +177,10 @@ struct GLProcs {
     PFNGLBUFFERDATAPROC_G glBufferData = nullptr;
     PFNGLMAPBUFFERPROC_G glMapBuffer = nullptr;
     PFNGLUNMAPBUFFERPROC_G glUnmapBuffer = nullptr;
+    PFNGLBINDFRAMEBUFFERPROC_G glBindFramebuffer = nullptr;
+    PFNGLISFRAMEBUFFERPROC_G glIsFramebuffer = nullptr;
+    PFNGLCHECKFRAMEBUFFERSTATUSPROC_G glCheckFramebufferStatus = nullptr;
+    PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC_G glGetFramebufferAttachmentParameteriv = nullptr;
     bool initialized = false;
     bool pboSupported = false;
 
@@ -163,6 +193,11 @@ struct GLProcs {
         glBufferData = reinterpret_cast<PFNGLBUFFERDATAPROC_G>(resolveGLProc("glBufferData"));
         glMapBuffer = reinterpret_cast<PFNGLMAPBUFFERPROC_G>(resolveGLProc("glMapBuffer"));
         glUnmapBuffer = reinterpret_cast<PFNGLUNMAPBUFFERPROC_G>(resolveGLProc("glUnmapBuffer"));
+        glBindFramebuffer = reinterpret_cast<PFNGLBINDFRAMEBUFFERPROC_G>(resolveGLProc("glBindFramebuffer"));
+        glIsFramebuffer = reinterpret_cast<PFNGLISFRAMEBUFFERPROC_G>(resolveGLProc("glIsFramebuffer"));
+        glCheckFramebufferStatus = reinterpret_cast<PFNGLCHECKFRAMEBUFFERSTATUSPROC_G>(resolveGLProc("glCheckFramebufferStatus"));
+        glGetFramebufferAttachmentParameteriv = reinterpret_cast<PFNGLGETFRAMEBUFFERATTACHMENTPARAMETERIVPROC_G>(
+            resolveGLProc("glGetFramebufferAttachmentParameteriv"));
         pboSupported = (glGenBuffers && glDeleteBuffers && glBindBuffer &&
                         glBufferData && glMapBuffer && glUnmapBuffer);
         XPLMDebugString(pboSupported
@@ -194,8 +229,31 @@ struct Config {
     CropRect pfdCrop{};
     CropRect mfdCrop{};
     CaptureMode captureMode = CaptureMode::Auto;
+    int panelRenderType = -1; // -1=auto (prefers 2 then 1), 0=2D, 1=3D non-lit, 2=3D lit
     CropRect pfdPanelRect{};
     CropRect mfdPanelRect{};
+};
+
+enum class PanelSlot : int {
+    None = 0,
+    EarlyRt1 = 1,
+    EarlyRt2 = 2,
+    LateRt1 = 3,
+    LateRt2 = 4,
+    WindowRt1 = 5,
+    WindowRt2 = 6
+};
+
+struct PanelProbeSample {
+    bool valid = false;
+    GLint drawFbo = 0;
+    GLint readFbo = 0;
+    GLint texId = 0;
+    GLint readBuf = 0;
+    int r0 = 0; // (0,0) Laminar PFD raw
+    int r1 = 0; // target PFD rect
+    int r2 = 0; // target MFD rect
+    int r3 = 0; // Y-flipped PFD rect check (1536,1280)
 };
 
 static GLProcs g_gl;
@@ -204,15 +262,30 @@ static std::mutex g_configMutex;
 
 // Active runtime capture state (updated on plane load / config reload)
 static std::atomic<bool> g_activePanelMode{false};
+static std::atomic<int> g_activePanelRenderType{-1};
+static std::atomic<int> g_lockedPanelSlot{0}; // PanelSlot
 static std::atomic<int64_t> g_lastPanelFrameMs{0};
+static XPLMDataRef g_drPanelRenderType = nullptr;
 static std::mutex g_panelStateMutex;
 static CropRect g_activePfdPanelRect{1536, 0, 1024, 768};
 static CropRect g_activeMfdPanelRect{1536, 768, 1024, 768};
 static std::string g_activeAircraftDesc = "(none)";
 static std::string g_activeModeReason = "avionics";
-static bool g_panelDrawHooked = false;
+static bool g_panelEarlyHooked = false;
+static bool g_panelLateHooked = false;
+static bool g_panelWindowHooked = false;
 static XPLMFlightLoopID g_rehookFlightLoop = nullptr;
 static int g_rehookPassRemaining = 0;
+
+// Recorded panel FBOs per panel_render_type (1=3D non-lit, 2=3D lit)
+static GLuint g_recordedPanelFbo[3] = {0, 0, 0};
+static GLint g_recordedPanelVp[3][4] = {{0,0,0,0}, {0,0,0,0}, {0,0,0,0}};
+
+// Lightweight once-per-second probe state (main X-Plane GL thread only)
+static int64_t g_lastProbeMs = 0;
+static int g_probeAttemptCount = 0;
+static bool g_probeActiveThisFrame = false;
+static PanelProbeSample g_probeSamples[7] = {};
 
 static int64_t steadyNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -347,6 +420,9 @@ static void loadConfig() {
                 cfg.pfdPanelRect = parseCrop(val);
             } else if (key == "mfd_panel_rect") {
                 cfg.mfdPanelRect = parseCrop(val);
+            } else if (key == "panel_render_type") {
+                int rt = std::stoi(val);
+                if (rt >= -1 && rt <= 2) cfg.panelRenderType = rt;
             }
         } catch (...) {
             XPLMDebugString(("G1000Streamer: Ignoring invalid config value for '" + key + "'\n").c_str());
@@ -369,7 +445,7 @@ static void loadConfig() {
     oss << "G1000Streamer: Loaded config (" << iniPath << ") - Bind:" << cfg.bindIp
         << " PFD:" << cfg.pfdPort << " MFD:" << cfg.mfdPort
         << " FPS:" << cfg.targetFps << " Q:" << cfg.jpegQuality
-        << " Mode:" << modeStr << "\n";
+        << " Mode:" << modeStr << " PanelRenderType:" << cfg.panelRenderType << "\n";
     XPLMDebugString(oss.str().c_str());
 }
 
@@ -491,7 +567,10 @@ struct GLPackStateGuard {
     bool hasPbo = false;
 
     explicit GLPackStateGuard(bool pboSupported) : hasPbo(pboSupported) {
-        if (hasPbo) glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPbo);
+        if (hasPbo) {
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPbo);
+            if (g_gl.glBindBuffer) g_gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        }
         glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
         glGetIntegerv(GL_PACK_ROW_LENGTH, &prevRowLen);
         glGetIntegerv(GL_PACK_SKIP_ROWS, &prevSkipRows);
@@ -514,6 +593,39 @@ struct GLPackStateGuard {
         glPixelStorei(GL_PACK_SKIP_ROWS, prevSkipRows);
         glPixelStorei(GL_PACK_SKIP_PIXELS, prevSkipPixels);
         glPixelStorei(GL_PACK_SWAP_BYTES, prevSwapBytes);
+    }
+};
+
+struct GLReadFboGuard {
+    GLint prevReadFbo = 0;
+    GLint prevReadBuf = 0;
+    bool changedFbo = false;
+    bool changedBuf = false;
+
+    explicit GLReadFboGuard(GLuint targetFbo) {
+        if (g_gl.glBindFramebuffer) {
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+            if (static_cast<GLuint>(prevReadFbo) != targetFbo) {
+                g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbo);
+                changedFbo = true;
+            }
+        }
+        if (targetFbo != 0) {
+            glGetIntegerv(GL_READ_BUFFER, &prevReadBuf);
+            if (prevReadBuf == GL_NONE) {
+                glReadBuffer(GL_COLOR_ATTACHMENT0);
+                changedBuf = true;
+            }
+        }
+    }
+
+    ~GLReadFboGuard() {
+        if (changedBuf) {
+            glReadBuffer(static_cast<GLenum>(prevReadBuf));
+        }
+        if (changedFbo && g_gl.glBindFramebuffer) {
+            g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        }
     }
 };
 
@@ -594,6 +706,7 @@ public:
 
     void resetViewportLog() {
         m_loggedViewport = false;
+        m_logNextFrameStats.store(true, std::memory_order_relaxed);
         resetPboAndStaging();
     }
 
@@ -936,6 +1049,25 @@ private:
                 }
 
                 if (gotFrame) {
+                    if (m_logNextFrameStats.exchange(false, std::memory_order_relaxed)) {
+                        size_t totalPx = static_cast<size_t>(w) * static_cast<size_t>(h);
+                        size_t sampled = 0;
+                        size_t nonBlack = 0;
+                        uint8_t maxRgb = 0;
+                        for (size_t i = 0; i < totalPx; i += 16) {
+                            const uint8_t* px = localPixels.data() + i * 4;
+                            uint8_t mx = std::max(px[0], std::max(px[1], px[2]));
+                            if (mx > maxRgb) maxRgb = mx;
+                            if (mx > 8) ++nonBlack;
+                            ++sampled;
+                        }
+                        int pct = sampled ? static_cast<int>((nonBlack * 100) / sampled) : 0;
+                        std::ostringstream oss;
+                        oss << "G1000Streamer: " << m_name << " first frame stats (" << w << "x" << h
+                            << ") maxRGB=" << static_cast<int>(maxRgb) << " nonBlack=" << pct << "%\n";
+                        XPLMDebugString(oss.str().c_str());
+                    }
+
                     int quality = 80;
                     {
                         std::lock_guard<std::mutex> lk(g_configMutex);
@@ -994,6 +1126,7 @@ private:
     bool m_pboPrimed = false;
     bool m_loggedViewport = false;
     bool m_loggedMapWarn = false;
+    std::atomic<bool> m_logNextFrameStats{true};
     std::chrono::steady_clock::time_point m_lastCapture{};
 
     std::mutex m_frameMutex;
@@ -1020,13 +1153,128 @@ static std::unique_ptr<DeviceStreamer> g_mfdStreamer;
 static XPLMMenuID g_menuId = nullptr;
 static int g_parentMenuItem = -1;
 
-static int panelGaugesDrawCallback(XPLMDrawingPhase /*inPhase*/, int /*inIsBefore*/, void* /*inRefcon*/) {
+static const char* panelSlotName(PanelSlot slot) {
+    switch (slot) {
+        case PanelSlot::EarlyRt1: return "EarlyRt1";
+        case PanelSlot::EarlyRt2: return "EarlyRt2";
+        case PanelSlot::LateRt1: return "LateRt1";
+        case PanelSlot::LateRt2: return "LateRt2";
+        case PanelSlot::WindowRt1: return "WinRt1";
+        case PanelSlot::WindowRt2: return "WinRt2";
+        default: return "None";
+    }
+}
+
+static void resetPanelProbeState() {
+    g_lockedPanelSlot.store(static_cast<int>(PanelSlot::None), std::memory_order_relaxed);
+    g_lastProbeMs = 0;
+    g_probeAttemptCount = 0;
+    g_probeActiveThisFrame = false;
+    for (auto& s : g_probeSamples) s = PanelProbeSample{};
+    std::memset(g_recordedPanelFbo, 0, sizeof(g_recordedPanelFbo));
+    std::memset(g_recordedPanelVp, 0, sizeof(g_recordedPanelVp));
+}
+
+// Reads two small 32x32 patches inside a rect (center & top status bar) synchronously
+// and returns the maximum RGB channel value (0..255).
+static int sampleRectMaxRgb(const GLint vp[4], int rx, int ry, int rw, int rh) {
+    if (rw <= 0 || rh <= 0) return -1;
+    if (rx < 0 || ry < 0 || rx + rw > vp[2] || ry + rh > vp[3]) return -1;
+
+    static constexpr int kPatch = 32;
+    uint8_t buf[kPatch * kPatch * 4];
+    int pts[2][2] = {
+        { vp[0] + rx + std::max(0, rw / 2 - kPatch / 2),       vp[1] + ry + std::max(0, rh / 2 - kPatch / 2) },
+        { vp[0] + rx + std::max(0, rw / 2 - kPatch / 2),       vp[1] + ry + std::max(0, rh - 64 - kPatch / 2) }
+    };
+    int maxVal = 0;
+    for (int p = 0; p < 2; ++p) {
+        int px = std::min(pts[p][0], vp[0] + vp[2] - kPatch);
+        int py = std::min(pts[p][1], vp[1] + vp[3] - kPatch);
+        if (px < vp[0] || py < vp[1]) continue;
+        std::memset(buf, 0, sizeof(buf));
+        glReadPixels(px, py, kPatch, kPatch, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+        for (size_t i = 0; i < sizeof(buf); i += 4) {
+            int m = std::max(static_cast<int>(buf[i]),
+                             std::max(static_cast<int>(buf[i + 1]), static_cast<int>(buf[i + 2])));
+            if (m > maxVal) maxVal = m;
+        }
+    }
+    return maxVal;
+}
+
+static PanelProbeSample runProbeOnFbo(GLuint targetFbo, GLint origDrawFbo, GLint origReadFbo,
+                                      const GLint vp[4], const CropRect& pfdRect, const CropRect& mfdRect) {
+    PanelProbeSample s{};
+    s.drawFbo = origDrawFbo;
+    s.readFbo = origReadFbo;
+
+    if (targetFbo != 0 && g_gl.glIsFramebuffer && !g_gl.glIsFramebuffer(targetFbo)) {
+        return s;
+    }
+
+    GLReadFboGuard fboGuard(targetFbo);
+    if (targetFbo != 0 && g_gl.glCheckFramebufferStatus &&
+        g_gl.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        return s;
+    }
+
+    glGetIntegerv(GL_READ_BUFFER, &s.readBuf);
+    if (targetFbo != 0 && g_gl.glGetFramebufferAttachmentParameteriv) {
+        g_gl.glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                   GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &s.texId);
+    }
+
+    GLPackStateGuard packGuard(g_gl.pboSupported);
+    s.r0 = sampleRectMaxRgb(vp, 0, 0, 1024, 768);
+    s.r1 = sampleRectMaxRgb(vp, pfdRect.x, pfdRect.y, pfdRect.w, pfdRect.h);
+    s.r2 = sampleRectMaxRgb(vp, mfdRect.x, mfdRect.y, mfdRect.w, mfdRect.h);
+    int flippedPfdY = std::max(0, vp[3] - pfdRect.y - pfdRect.h);
+    s.r3 = sampleRectMaxRgb(vp, pfdRect.x, flippedPfdY, pfdRect.w, pfdRect.h);
+    s.valid = true;
+    return s;
+}
+
+static void captureFromPanelFbo(GLuint targetFbo, const GLint vp[4],
+                                const CropRect& pfdRect, const CropRect& mfdRect) {
+    if (targetFbo != 0 && g_gl.glIsFramebuffer && !g_gl.glIsFramebuffer(targetFbo)) {
+        return;
+    }
+    GLReadFboGuard fboGuard(targetFbo);
+    if (targetFbo != 0 && g_gl.glCheckFramebufferStatus &&
+        g_gl.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        return;
+    }
+    if (vp[2] >= pfdRect.x + pfdRect.w && vp[3] >= pfdRect.y + pfdRect.h) {
+        g_lastPanelFrameMs.store(steadyNowMs(), std::memory_order_relaxed);
+    }
+    if (g_pfdStreamer) g_pfdStreamer->onPanelAfterDraw(vp, pfdRect);
+    if (g_mfdStreamer) g_mfdStreamer->onPanelAfterDraw(vp, mfdRect);
+}
+
+static int panelGaugesDrawCallback(XPLMDrawingPhase /*inPhase*/, int /*inIsBefore*/, void* inRefcon) {
     if (!g_activePanelMode.load(std::memory_order_relaxed)) {
         return 1;
     }
+
+    g_gl.init();
+
+    if (!g_drPanelRenderType) {
+        g_drPanelRenderType = XPLMFindDataRef("sim/graphics/view/panel_render_type");
+    }
+    int renderType = g_drPanelRenderType ? XPLMGetDatai(g_drPanelRenderType) : 2;
+    if (renderType != 1 && renderType != 2) {
+        return 1;
+    }
+
     GLint vp[4] = {0, 0, 0, 0};
     glGetIntegerv(GL_VIEWPORT, vp);
     if (vp[2] <= 0 || vp[3] <= 0) return 1;
+
+    GLint drawFbo = 0;
+    GLint readFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &drawFbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
 
     CropRect pfdRect{}, mfdRect{};
     {
@@ -1036,24 +1284,180 @@ static int panelGaugesDrawCallback(XPLMDrawingPhase /*inPhase*/, int /*inIsBefor
     }
 
     if (vp[2] >= pfdRect.x + pfdRect.w && vp[3] >= pfdRect.y + pfdRect.h) {
-        g_lastPanelFrameMs.store(steadyNowMs(), std::memory_order_relaxed);
+        g_recordedPanelFbo[renderType] = static_cast<GLuint>(drawFbo);
+        for (int i = 0; i < 4; ++i) g_recordedPanelVp[renderType][i] = vp[i];
     }
-    if (g_pfdStreamer) g_pfdStreamer->onPanelAfterDraw(vp, pfdRect);
-    if (g_mfdStreamer) g_mfdStreamer->onPanelAfterDraw(vp, mfdRect);
+
+    bool isLate = (reinterpret_cast<intptr_t>(inRefcon) == 2);
+    PanelSlot mySlot = isLate
+        ? ((renderType == 2) ? PanelSlot::LateRt2 : PanelSlot::LateRt1)
+        : ((renderType == 2) ? PanelSlot::EarlyRt2 : PanelSlot::EarlyRt1);
+
+    PanelSlot locked = static_cast<PanelSlot>(g_lockedPanelSlot.load(std::memory_order_relaxed));
+    if (locked != PanelSlot::None) {
+        if (locked == mySlot) {
+            captureFromPanelFbo(static_cast<GLuint>(drawFbo), vp, pfdRect, mfdRect);
+        }
+        return 1;
+    }
+
+    // Not locked yet: trigger one probe sweep per second across Early, Late, and Window slots
+    int64_t nowMs = steadyNowMs();
+    if (!g_probeActiveThisFrame && (nowMs - g_lastProbeMs >= 1000)) {
+        g_probeActiveThisFrame = true;
+        g_lastProbeMs = nowMs;
+        ++g_probeAttemptCount;
+        for (auto& s : g_probeSamples) s = PanelProbeSample{};
+    }
+
+    if (g_probeActiveThisFrame && vp[2] >= pfdRect.x + pfdRect.w && vp[3] >= pfdRect.y + pfdRect.h) {
+        g_probeSamples[static_cast<int>(mySlot)] =
+            runProbeOnFbo(static_cast<GLuint>(drawFbo), drawFbo, readFbo, vp, pfdRect, mfdRect);
+    }
+
     return 1;
 }
 
-static void unhookPanelDraw() {
-    if (g_panelDrawHooked) {
-        XPLMUnregisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, nullptr);
-        g_panelDrawHooked = false;
+static int panelWindowDrawCallback(XPLMDrawingPhase /*inPhase*/, int /*inIsBefore*/, void* /*inRefcon*/) {
+    if (!g_activePanelMode.load(std::memory_order_relaxed)) {
+        return 1;
+    }
+
+    g_gl.init();
+
+    CropRect pfdRect{}, mfdRect{};
+    {
+        std::lock_guard<std::mutex> lk(g_panelStateMutex);
+        pfdRect = g_activePfdPanelRect;
+        mfdRect = g_activeMfdPanelRect;
+    }
+
+    PanelSlot locked = static_cast<PanelSlot>(g_lockedPanelSlot.load(std::memory_order_relaxed));
+    if (locked == PanelSlot::WindowRt1 || locked == PanelSlot::WindowRt2) {
+        int rt = (locked == PanelSlot::WindowRt2) ? 2 : 1;
+        if (g_recordedPanelFbo[rt] != 0 && g_recordedPanelVp[rt][2] > 0) {
+            captureFromPanelFbo(g_recordedPanelFbo[rt], g_recordedPanelVp[rt], pfdRect, mfdRect);
+        }
+        return 1;
+    }
+
+    if (locked != PanelSlot::None || !g_probeActiveThisFrame) {
+        return 1;
+    }
+
+    g_probeActiveThisFrame = false;
+
+    GLint origDrawFbo = 0, origReadFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &origDrawFbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &origReadFbo);
+
+    for (int rt = 1; rt <= 2; ++rt) {
+        if (g_recordedPanelFbo[rt] != 0 && g_recordedPanelVp[rt][2] > 0) {
+            PanelSlot slot = (rt == 2) ? PanelSlot::WindowRt2 : PanelSlot::WindowRt1;
+            g_probeSamples[static_cast<int>(slot)] = runProbeOnFbo(
+                g_recordedPanelFbo[rt], static_cast<GLint>(g_recordedPanelFbo[rt]), origReadFbo,
+                g_recordedPanelVp[rt], pfdRect, mfdRect);
+        }
+    }
+
+    int targetRt = g_activePanelRenderType.load(std::memory_order_relaxed);
+    auto slotAllowed = [targetRt](PanelSlot s) {
+        if (targetRt < 0) return true;
+        int rt = (s == PanelSlot::EarlyRt2 || s == PanelSlot::LateRt2 || s == PanelSlot::WindowRt2) ? 2 : 1;
+        return rt == targetRt;
+    };
+    // Choose the best post-SASL slot:
+    // If Late sees bright Aerobask rect and Early does NOT -> Late runs after SASL (FIFO).
+    // If Early sees bright Aerobask rect and Late does NOT -> Early runs after SASL (LIFO).
+    // Otherwise prefer Window (guaranteed after all Gauges callbacks), then Late, then Early.
+    // Prefer rt=2 (3D lit) over rt=1 (3D non-lit), and both-screens-bright over one-screen-bright.
+    PanelSlot winner = PanelSlot::None;
+    for (int pass = 0; pass < 2 && winner == PanelSlot::None; ++pass) {
+        auto check = (pass == 0) ? +[](const PanelProbeSample& s) { return s.valid && s.r1 > 16 && s.r2 > 16; }
+                                 : +[](const PanelProbeSample& s) { return s.valid && (s.r1 > 16 || s.r2 > 16); };
+        const int rts[2] = {2, 1};
+        for (int rt : rts) {
+            PanelSlot sEarly = (rt == 2) ? PanelSlot::EarlyRt2 : PanelSlot::EarlyRt1;
+            PanelSlot sLate  = (rt == 2) ? PanelSlot::LateRt2  : PanelSlot::LateRt1;
+            PanelSlot sWin   = (rt == 2) ? PanelSlot::WindowRt2 : PanelSlot::WindowRt1;
+            if (!slotAllowed(sLate)) continue;
+
+            bool eOk = check(g_probeSamples[static_cast<int>(sEarly)]);
+            bool lOk = check(g_probeSamples[static_cast<int>(sLate)]);
+            bool wOk = check(g_probeSamples[static_cast<int>(sWin)]);
+
+            if (lOk && !eOk) { winner = sLate; break; }
+            if (eOk && !lOk) { winner = sEarly; break; }
+            if (wOk)         { winner = sWin; break; }
+            if (lOk)         { winner = sLate; break; }
+            if (eOk)         { winner = sEarly; break; }
+        }
+    }
+
+    if (g_probeAttemptCount <= 2 || g_probeAttemptCount == 5 || winner != PanelSlot::None) {
+        std::ostringstream oss;
+        oss << "G1000Streamer: Panel probe #" << g_probeAttemptCount << " (targetRt=" << targetRt << "):";
+        for (int i = 1; i <= 6; ++i) {
+            const auto& s = g_probeSamples[i];
+            if (!s.valid) continue;
+            oss << " " << panelSlotName(static_cast<PanelSlot>(i))
+                << "(dfbo=" << s.drawFbo << ",rfbo=" << s.readFbo << ",tex=" << s.texId
+                << ",rb=0x" << std::hex << s.readBuf << std::dec
+                << ",r0=" << s.r0 << ",r1=" << s.r1 << ",r2=" << s.r2 << ",r3=" << s.r3 << ")";
+        }
+        oss << "\n";
+        XPLMDebugString(oss.str().c_str());
+    }
+
+    if (winner != PanelSlot::None) {
+        const auto& ws = g_probeSamples[static_cast<int>(winner)];
+        g_lockedPanelSlot.store(static_cast<int>(winner), std::memory_order_relaxed);
+        if (g_pfdStreamer) g_pfdStreamer->resetViewportLog();
+        if (g_mfdStreamer) g_mfdStreamer->resetViewportLog();
+        std::ostringstream oss;
+        oss << "G1000Streamer: Locked PANEL capture to " << panelSlotName(winner)
+            << " (fbo=" << ws.drawFbo << ", tex=" << ws.texId
+            << ", pfdMax=" << ws.r1 << ", mfdMax=" << ws.r2 << ")\n";
+        XPLMDebugString(oss.str().c_str());
+    }
+
+    return 1;
+}
+
+static void unhookPanelLateDraw() {
+    if (g_panelLateHooked) {
+        XPLMUnregisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, reinterpret_cast<void*>(static_cast<intptr_t>(2)));
+        g_panelLateHooked = false;
     }
 }
 
 static void rehookPanelDrawTail() {
-    unhookPanelDraw();
-    XPLMRegisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, nullptr);
-    g_panelDrawHooked = true;
+    unhookPanelLateDraw();
+    XPLMRegisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, reinterpret_cast<void*>(static_cast<intptr_t>(2)));
+    g_panelLateHooked = true;
+}
+
+static void ensureBasePanelHooks() {
+    if (!g_panelEarlyHooked) {
+        XPLMRegisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, reinterpret_cast<void*>(static_cast<intptr_t>(1)));
+        g_panelEarlyHooked = true;
+    }
+    if (!g_panelWindowHooked) {
+        XPLMRegisterDrawCallback(&panelWindowDrawCallback, xplm_Phase_Window, 1, nullptr);
+        g_panelWindowHooked = true;
+    }
+}
+
+static void unhookAllPanelDraws() {
+    unhookPanelLateDraw();
+    if (g_panelEarlyHooked) {
+        XPLMUnregisterDrawCallback(&panelGaugesDrawCallback, xplm_Phase_Gauges, 0, reinterpret_cast<void*>(static_cast<intptr_t>(1)));
+        g_panelEarlyHooked = false;
+    }
+    if (g_panelWindowHooked) {
+        XPLMUnregisterDrawCallback(&panelWindowDrawCallback, xplm_Phase_Window, 1, nullptr);
+        g_panelWindowHooked = false;
+    }
 }
 
 static float rehookFlightLoopCallback(float /*inElapsedSinceLastCall*/, float /*inElapsedTimeSinceLastFlightLoop*/, int /*inCounter*/, void* /*inRefcon*/) {
@@ -1062,9 +1466,10 @@ static float rehookFlightLoopCallback(float /*inElapsedSinceLastCall*/, float /*
         return 0.0f;
     }
     rehookPanelDrawTail();
+    resetPanelProbeState();
     if (g_pfdStreamer) g_pfdStreamer->resetViewportLog();
     if (g_mfdStreamer) g_mfdStreamer->resetViewportLog();
-    XPLMDebugString("G1000Streamer: Re-hooked xplm_Phase_Gauges (after-draw) at tail after aircraft SASL initialization.\n");
+    XPLMDebugString("G1000Streamer: Re-hooked xplm_Phase_Gauges (after-draw) at tail and reset panel auto-probe.\n");
     --g_rehookPassRemaining;
     return (g_rehookPassRemaining > 0) ? 4.0f : 0.0f;
 }
@@ -1113,12 +1518,15 @@ static void updateCaptureModeForCurrentAircraft() {
         g_activeModeReason = reason;
     }
     g_activePanelMode.store(usePanel, std::memory_order_relaxed);
+    g_activePanelRenderType.store(cfg.panelRenderType, std::memory_order_relaxed);
     g_lastPanelFrameMs.store(0, std::memory_order_relaxed);
+    resetPanelProbeState();
 
     if (g_pfdStreamer) g_pfdStreamer->resetViewportLog();
     if (g_mfdStreamer) g_mfdStreamer->resetViewportLog();
 
     if (usePanel) {
+        ensureBasePanelHooks();
         rehookPanelDrawTail();
         if (g_rehookFlightLoop) {
             g_rehookPassRemaining = 2; // Re-hook at +2s and +6s so we always run AFTER SASL registers its draw callback
@@ -1130,7 +1538,7 @@ static void updateCaptureModeForCurrentAircraft() {
             << ") MFD=(" << mfdRect.x << "," << mfdRect.y << "," << mfdRect.w << "x" << mfdRect.h << ")\n";
         XPLMDebugString(oss.str().c_str());
     } else {
-        unhookPanelDraw();
+        unhookPanelLateDraw();
         if (g_rehookFlightLoop) {
             g_rehookPassRemaining = 0;
             XPLMScheduleFlightLoop(g_rehookFlightLoop, 0.0f, 1);
@@ -1162,7 +1570,9 @@ static void menuHandler(void* /*inMenuRef*/, void* inItemRef) {
         oss << "G1000Streamer Status: Aircraft='" << acf << "', Mode="
             << (panelMode ? "PANEL" : "AVIONICS") << " (" << reason << ")";
         if (panelMode) {
-            oss << " [PFD=" << pr.x << "," << pr.y << "," << pr.w << "x" << pr.h
+            PanelSlot slot = static_cast<PanelSlot>(g_lockedPanelSlot.load(std::memory_order_relaxed));
+            oss << " [Slot=" << panelSlotName(slot)
+                << " PFD=" << pr.x << "," << pr.y << "," << pr.w << "x" << pr.h
                 << " MFD=" << mr.x << "," << mr.y << "," << mr.w << "x" << mr.h << "]";
         }
         oss << " | PFD="
@@ -1244,7 +1654,7 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
 }
 
 PLUGIN_API void XPluginStop(void) {
-    unhookPanelDraw();
+    unhookAllPanelDraws();
     if (g_rehookFlightLoop) {
         XPLMDestroyFlightLoop(g_rehookFlightLoop);
         g_rehookFlightLoop = nullptr;
@@ -1269,6 +1679,7 @@ PLUGIN_API void XPluginStop(void) {
 }
 
 PLUGIN_API int XPluginEnable(void) {
+    ensureBasePanelHooks();
     if (g_pfdStreamer) g_pfdStreamer->start();
     if (g_mfdStreamer) g_mfdStreamer->start();
     updateCaptureModeForCurrentAircraft();
@@ -1276,7 +1687,7 @@ PLUGIN_API int XPluginEnable(void) {
 }
 
 PLUGIN_API void XPluginDisable(void) {
-    unhookPanelDraw();
+    unhookAllPanelDraws();
     if (g_pfdStreamer) g_pfdStreamer->stop();
     if (g_mfdStreamer) g_mfdStreamer->stop();
 }
